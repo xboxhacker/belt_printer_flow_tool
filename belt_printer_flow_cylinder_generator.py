@@ -18,12 +18,15 @@ class GCodeGenerator:
         self.nozzle_diameter = nozzle_diameter
         self.adhesion_offset = adhesion_offset
         self.layer_heights = self.find_layer_heights()
-        if len(self.layer_heights) >= 2:
+        if not self.layer_heights:
+            self.last_z = 0
+            self.second_last_z = 0
+        elif len(self.layer_heights) == 1:
+            self.last_z = self.layer_heights[0]
+            self.second_last_z = 0
+        else:
             self.last_z = self.layer_heights[-1]
             self.second_last_z = self.layer_heights[-2]
-        else:
-            self.last_z = self.layer_heights[-1] if self.layer_heights else 0
-            self.second_last_z = 0
         self.min_x, self.max_x, self.min_y, self.max_y = self.find_overall_bounding_box()
         self.center_x = (self.min_x + self.max_x) / 2
         self.center_y = (self.min_y + self.max_y) / 2
@@ -116,20 +119,27 @@ class GCodeGenerator:
         continuation_gcode += "G90 ; Absolute positioning\n"
         continuation_gcode += "M83 ; Relative extruder mode\n"
         continuation_gcode += f"M221 S{self.initial_flow_rate} ; Set initial flow rate to {self.initial_flow_rate}%\n"
+        
+        # Extrusion calculations
         extrusion_width = self.nozzle_diameter * 1.2
         extrusion_height = self.layer_height
         extrusion_area = extrusion_width * extrusion_height
-        filament_area = math.pi * ((1.75/2) ** 2)
+        filament_area = math.pi * ((1.75/2) ** 2)  # Assuming 1.75mm filament
         extrusion_ratio = extrusion_area / filament_area
+        
         radius = self.cylinder_radius
+        segments = 72  # Number of segments per revolution
         first_x = self.center_x + radius
         first_y = self.center_y
+        
+        # Initial positioning
         continuation_gcode += f"; Moving to start position for cylinder perimeter\n"
         continuation_gcode += f"G0 F3000 X{first_x:.3f} Y{first_y:.3f} ; Move to first point\n"
         continuation_gcode += f"G1 F1200 Z{self.start_z:.3f} ; Move to start height with adhesion offset\n"
         continuation_gcode += f"G1 F300 E5.0 ; Prime extruder for good adhesion\n"
+        
+        # First adhesion perimeter at constant Z
         continuation_gcode += f"; Printing first perimeter at Z={self.start_z:.3f} (with {self.adhesion_offset:.3f}mm adhesion offset)\n"
-        segments = 72
         for i in range(1, segments + 1):
             angle = (i * 2 * math.pi / segments)
             x = self.center_x + radius * math.cos(angle)
@@ -137,37 +147,58 @@ class GCodeGenerator:
             prev_x = self.center_x + radius * math.cos((i-1) * 2 * math.pi / segments)
             prev_y = self.center_y + radius * math.sin((i-1) * 2 * math.pi / segments)
             segment_length = math.sqrt((x - prev_x)**2 + (y - prev_y)**2)
-            extrusion = segment_length * extrusion_ratio * 1.3
+            extrusion = segment_length * extrusion_ratio * 1.3  # Extra extrusion for adhesion
             continuation_gcode += f"G1 F600 X{x:.3f} Y{y:.3f} E{extrusion:.4f}\n"
-        continuation_gcode += f"\n; Beginning spiral climb from Z={self.start_z:.3f}\n"
-        current_z = self.start_z
-        target_z = self.start_z + (self.num_sections * self.section_height)
+        
+        # Move up one layer height before starting spiral
+        spiral_start_z = self.start_z + self.layer_height
+        continuation_gcode += f"\n; Moving up one layer height to Z={spiral_start_z:.3f} before spiral climb\n"
+        continuation_gcode += f"G1 F1200 Z{spiral_start_z:.3f} ; Move to spiral start height\n"
+        
+        # Spiral vase mode starting one layer height higher
+        continuation_gcode += f"\n; Beginning spiral climb from Z={spiral_start_z:.3f}\n"
+        current_z = spiral_start_z
+        target_z = spiral_start_z + (self.num_sections * self.section_height)
         current_section = 0
         current_flow_rate = self.initial_flow_rate
-        z_per_segment = self.layer_height / segments
-        steps = int(((target_z - self.start_z) / z_per_segment) + 1)
-        for i in range(steps):
-            angle = ((i % segments) * 2 * math.pi / segments)
+        z_increment = self.layer_height / segments  # Incremental Z increase per segment
+        
+        total_layers = int((target_z - spiral_start_z) / self.layer_height) + 1
+        total_steps = total_layers * segments
+        
+        for i in range(total_steps):
+            angle = (i * 2 * math.pi / segments)
             x = self.center_x + radius * math.cos(angle)
             y = self.center_y + radius * math.sin(angle)
-            current_z += z_per_segment
-            section = int((current_z - self.start_z) / self.section_height)
+            prev_angle = (((i-1) % segments) * 2 * math.pi / segments)
+            prev_x = self.center_x + radius * math.cos(prev_angle)
+            prev_y = self.center_y + radius * math.sin(prev_angle)
+            
+            # Calculate Z for this step
+            current_z = spiral_start_z + (i * z_increment)
+            
+            # Check section boundaries and update flow rate
+            section = int((current_z - spiral_start_z) / self.section_height)
             if section > current_section:
                 current_section = section
                 current_flow_rate = self.initial_flow_rate + (section * self.flow_increase)
                 continuation_gcode += f"; Starting section {section+1} with flow rate {current_flow_rate:.1f}%\n"
                 continuation_gcode += f"M221 S{current_flow_rate:.1f} ; Set flow rate to {current_flow_rate:.1f}%\n"
-            prev_angle = ((i-1) % segments * 2 * math.pi / segments)
-            prev_x = self.center_x + radius * math.cos(prev_angle)
-            prev_y = self.center_y + radius * math.sin(prev_angle)
-            segment_length = math.sqrt((x - prev_x)**2 + (y - prev_y)**2 + z_per_segment**2)
+            
+            # Calculate extrusion for this segment
+            segment_length = math.sqrt((x - prev_x)**2 + (y - prev_y)**2 + z_increment**2)
             extrusion = segment_length * extrusion_ratio
-            continuation_gcode += f"G1 X{x:.3f} Y{y:.3f} Z{current_z:.4f} E{extrusion:.4f} F800\n"
-            if (i % segments) == 0 and i > 0:
-                layer_num = int((current_z - self.start_z) / self.layer_height)
-                continuation_gcode += f"; Layer {layer_num}, Z={current_z:.2f}\n"
+            
+            continuation_gcode += f"G1 X{x:.3f} Y{y:.3f} Z{current_z:.3f} E{extrusion:.4f} F800\n"
+            
+            # Add layer comment at each full revolution
+            if (i + 1) % segments == 0:
+                layer_num = (i + 1) // segments
+                continuation_gcode += f"; Layer {layer_num}, Z={current_z:.3f}\n"
+            
             if current_z >= target_z:
                 break
+        
         continuation_gcode += "\n; End spiral vase cylinder\n"
         if self.print_end_sequence:
             continuation_gcode += "\n" + self.print_end_sequence + "\n"
@@ -176,6 +207,7 @@ class GCodeGenerator:
             continuation_gcode += "M140 S0 ; Turn off bed\n"
             continuation_gcode += "M107 ; Turn off fan\n"
             continuation_gcode += "M84 ; Disable motors\n"
+        
         full_gcode = base_gcode_cleaned + continuation_gcode
         return full_gcode
 
@@ -402,19 +434,30 @@ def main():
         
         row += 1
         def on_generate():
-            layer_height = float(layer_height_entry.get())
-            section_height = float(section_height_entry.get())
-            initial_flow_rate = int(initial_flow_rate_entry.get())
-            bed_temp = int(bed_temp_entry.get())
-            nozzle_temp = int(nozzle_temp_entry.get())
-            flow_increase = int(flow_increase_entry.get())
-            num_sections = int(num_sections_entry.get())
-            nozzle_diameter = float(nozzle_diameter_entry.get())
-            cylinder_diameter = float(cylinder_diameter_entry.get())
-            adhesion_offset = float(adhesion_offset_entry.get())
-            
-            create_gcode_file(base_gcode, layer_height, section_height, initial_flow_rate, bed_temp, nozzle_temp, 
-                              flow_increase, num_sections, nozzle_diameter, cylinder_diameter, adhesion_offset)
+            try:
+                layer_height = float(layer_height_entry.get())
+                if layer_height <= 0:
+                    raise ValueError("Layer height must be positive")
+                section_height = float(section_height_entry.get())
+                if section_height <= 0:
+                    raise ValueError("Section height must be positive")
+                initial_flow_rate = int(initial_flow_rate_entry.get())
+                bed_temp = int(bed_temp_entry.get())
+                nozzle_temp = int(nozzle_temp_entry.get())
+                flow_increase = int(flow_increase_entry.get())
+                num_sections = int(num_sections_entry.get())
+                nozzle_diameter = float(nozzle_diameter_entry.get())
+                if nozzle_diameter <= 0:
+                    raise ValueError("Nozzle diameter must be positive")
+                cylinder_diameter = float(cylinder_diameter_entry.get())
+                if cylinder_diameter <= 0:
+                    raise ValueError("Cylinder diameter must be positive")
+                adhesion_offset = float(adhesion_offset_entry.get())
+                
+                create_gcode_file(base_gcode, layer_height, section_height, initial_flow_rate, bed_temp, nozzle_temp, 
+                                flow_increase, num_sections, nozzle_diameter, cylinder_diameter, adhesion_offset)
+            except ValueError as e:
+                messagebox.showerror("Invalid Input", f"Error: {e}")
         
         generate_button = ttk.Button(main_frame, text="Generate G-Code", command=on_generate)
         generate_button.grid(row=row, column=0, columnspan=2, pady=30)
@@ -423,7 +466,6 @@ def main():
         row += 1
         status_label = ttk.Label(main_frame, text="Ready. Place base.gcode in the same folder as this script.", font=("Arial", 8), foreground="gray")
         status_label.grid(row=row, column=0, columnspan=2, pady=(5, 0), sticky="w")
-        
         
         # Center the window
         root.update_idletasks()
